@@ -40,6 +40,11 @@
   let downsampler = null
   let cleanGain   = null
   let source      = null
+  let analyser    = null
+
+  // Oscilloscope
+  let canvasEl    = $state(null)
+  let drawRaf     = null
 
   // ── Playback ──────────────────────────────────────────────────
   let isPlaying   = $state(false)
@@ -87,11 +92,16 @@
   function buildGraph() {
     if (!audioCtx) return
 
+    // Analyser taps the output for the live oscilloscope (doesn't alter audio)
+    analyser = audioCtx.createAnalyser()
+    analyser.fftSize = 1024
+
     if (mode === 'chiptune') {
       // Clean playback — the buffer is already 8-bit by synthesis
       cleanGain = audioCtx.createGain()
       cleanGain.gain.value = 1
       cleanGain.connect(audioCtx.destination)
+      cleanGain.connect(analyser)
       chainEntry = cleanGain
       return
     }
@@ -122,6 +132,7 @@
     waveShaper.connect(lowpass)
     lowpass.connect(downsampler)
     downsampler.connect(audioCtx.destination)
+    downsampler.connect(analyser)
     applyEffects()
   }
 
@@ -273,6 +284,46 @@
     return `${m}:${Math.floor(s % 60).toString().padStart(2, '0')}`
   }
 
+  // ── Oscilloscope ─────────────────────────────────────────────
+  function drawWave() {
+    if (!canvasEl) return
+    const ctx = canvasEl.getContext('2d')
+    const W = canvasEl.width
+    const H = canvasEl.height
+
+    ctx.fillStyle = '#fdf6e3'        // cream
+    ctx.fillRect(0, 0, W, H)
+    ctx.strokeStyle = '#f0e6c8'      // midline
+    ctx.lineWidth = 1
+    ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke()
+
+    if (!analyser) return
+    let buf
+    try {
+      buf = new Uint8Array(analyser.fftSize)
+      analyser.getByteTimeDomainData(buf)
+    } catch { return } // analyser may briefly belong to a closed context
+
+    ctx.strokeStyle = '#c9a84c'      // gold
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    const slice = W / buf.length
+    for (let i = 0; i < buf.length; i++) {
+      const v = buf[i] / 128 - 1
+      const y = H / 2 + v * (H / 2) * 0.85
+      const x = i * slice
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)
+    }
+    ctx.stroke()
+  }
+
+  $effect(() => {
+    if (!canvasEl) return
+    const loop = () => { drawWave(); drawRaf = requestAnimationFrame(loop) }
+    loop()
+    return () => cancelAnimationFrame(drawRaf)
+  })
+
   // ── Download ─────────────────────────────────────────────────
   let downloading = $state(false)
 
@@ -330,6 +381,7 @@
 
   onDestroy(() => {
     cancelAnimationFrame(rafId)
+    cancelAnimationFrame(drawRaf)
     if (source) try { source.stop() } catch {}
     if (audioCtx) try { audioCtx.close() } catch {}
   })
@@ -401,6 +453,12 @@
         </div>
         <span class="time">{fmt(currentTime)} / {fmt(duration)}</span>
       </div>
+    </div>
+
+    <!-- Live oscilloscope -->
+    <div class="section">
+      <div class="section-label">🌊 live waveform</div>
+      <canvas bind:this={canvasEl} class="scope" width="520" height="90"></canvas>
     </div>
 
     {#if mode === 'dsp'}
@@ -475,5 +533,13 @@
     color: var(--text-muted);
     margin-top: 8px;
     font-style: italic;
+  }
+  .scope {
+    display: block;
+    width: 100%;
+    height: 90px;
+    border-radius: 8px;
+    border: 1px solid var(--gold-light);
+    background: var(--cream);
   }
 </style>
