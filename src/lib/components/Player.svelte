@@ -2,29 +2,46 @@
   import { onDestroy } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { makeBitCrushCurve, encodeWav } from '$lib/audio.js'
+  import { transcribe } from '$lib/transcribe.js'
+  import { renderChiptune } from '$lib/chiptune.js'
   import downsamplerUrl from '$lib/worklet/downsampler.js?url'
   import ChiptuneControls from './ChiptuneControls.svelte'
 
   let { audioBytes = null, trackName = '' } = $props()
 
-  // Effect params — more aggressive defaults for real 8-bit sound
+  // ── Mode ──────────────────────────────────────────────────────
+  let mode = $state('dsp') // 'dsp' | 'chiptune'
+
+  // ── DSP params ────────────────────────────────────────────────
   let bitDepth   = $state(4)
   let sampleRate = $state(6000)
   let waveCrush  = $state(0.9)
   let vocalRemoval = $state(false)
 
-  // Audio graph
+  // ── Chiptune params ───────────────────────────────────────────
+  let waveform = $state('square') // 'square' | 'triangle' | 'pulse' | 'sawtooth'
+  let notes = null
+  let transcribing = $state(false)
+  let transcribeProgress = $state(0)
+  let rendering = $state(false)
+  let chiptuneError = $state('')
+
+  // ── Buffers ───────────────────────────────────────────────────
+  let originalBuffer = $state(null)
+  let chiptuneBuffer = $state(null)
+  let rawBytes = null
+
+  // ── Audio graph ───────────────────────────────────────────────
   let audioCtx    = null
-  let audioBuffer = $state(null)
-  let rawBytes    = null      // kept for chain rebuilds
-  let chainEntry  = null      // first node a source connects to
+  let chainEntry  = null
   let preGain     = null
   let waveShaper  = null
   let lowpass     = null
   let downsampler = null
+  let cleanGain   = null
   let source      = null
 
-  // Playback state
+  // ── Playback ──────────────────────────────────────────────────
   let isPlaying   = $state(false)
   let startedAt   = 0
   let pausedAt    = 0
@@ -32,12 +49,54 @@
   let currentTime = $state(0)
   let rafId       = null
 
-  // ── Build the audio context + effects chain ──────────────────
-  async function initChain(buffer) {
-    if (audioCtx) try { audioCtx.close() } catch {}
+  const activeBuffer = $derived(mode === 'chiptune' ? chiptuneBuffer : originalBuffer)
+  const isStereo     = $derived((originalBuffer?.numberOfChannels ?? 0) >= 2)
+  const busy         = $derived(transcribing || rendering)
+
+  // ── Decode incoming audio ─────────────────────────────────────
+  $effect(() => {
+    if (audioBytes) {
+      rawBytes = audioBytes
+      loadAudio(audioBytes)
+    }
+  })
+
+  async function loadAudio(bytes) {
+    // Reset everything for a new track
+    notes = null
+    chiptuneBuffer = null
+    chiptuneError = ''
+    mode = 'dsp'
+
+    await initContext()
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    originalBuffer = await audioCtx.decodeAudioData(ab.slice(0))
+    duration = originalBuffer.duration
+    buildGraph()
+    resetPlayback()
+  }
+
+  // ── Audio context + worklet ───────────────────────────────────
+  async function initContext() {
+    if (audioCtx) try { await audioCtx.close() } catch {}
     audioCtx = new AudioContext()
     await audioCtx.audioWorklet.addModule(downsamplerUrl)
+  }
 
+  // Build the playback graph for the current mode.
+  function buildGraph() {
+    if (!audioCtx) return
+
+    if (mode === 'chiptune') {
+      // Clean playback — the buffer is already 8-bit by synthesis
+      cleanGain = audioCtx.createGain()
+      cleanGain.gain.value = 1
+      cleanGain.connect(audioCtx.destination)
+      chainEntry = cleanGain
+      return
+    }
+
+    // DSP mode — full crush chain
     preGain     = audioCtx.createGain()
     waveShaper  = audioCtx.createWaveShaper()
     lowpass     = audioCtx.createBiquadFilter()
@@ -46,18 +105,14 @@
       processorOptions: { targetRate: sampleRate },
     })
 
-    // Vocal removal — L-R cancellation (requires stereo source)
-    if (vocalRemoval && buffer?.numberOfChannels >= 2) {
-      const splitter     = audioCtx.createChannelSplitter(2)
-      const rightInverter = audioCtx.createGain()
-      rightInverter.gain.value = -1
+    if (vocalRemoval && originalBuffer?.numberOfChannels >= 2) {
+      const splitter = audioCtx.createChannelSplitter(2)
+      const inv = audioCtx.createGain(); inv.gain.value = -1
       const merger = audioCtx.createChannelMerger(1)
-
-      splitter.connect(merger, 0, 0)        // Left  → merger
-      splitter.connect(rightInverter, 1)     // Right → inverter
-      rightInverter.connect(merger, 0, 0)   // -Right → merger  (sum = L - R)
+      splitter.connect(merger, 0, 0)
+      splitter.connect(inv, 1)
+      inv.connect(merger, 0, 0)
       merger.connect(preGain)
-
       chainEntry = splitter
     } else {
       chainEntry = preGain
@@ -67,74 +122,105 @@
     waveShaper.connect(lowpass)
     lowpass.connect(downsampler)
     downsampler.connect(audioCtx.destination)
-
     applyEffects()
   }
 
   function applyEffects() {
-    if (!waveShaper || !lowpass || !preGain || !downsampler) return
-
-    // Bitcrusher curve
+    if (mode !== 'dsp' || !waveShaper) return
     waveShaper.curve = makeBitCrushCurve(bitDepth)
     waveShaper.oversample = 'none'
-
-    // Drive gain — higher waveCrush = harder into the quantizer
     preGain.gain.value = 0.8 + waveCrush * 5.0
-
-    // Lowpass at half target sample rate
     lowpass.frequency.value = Math.min(sampleRate / 2, audioCtx.sampleRate / 2)
-
-    // Tell the worklet to update its step
     downsampler.port.postMessage({ targetRate: sampleRate })
   }
 
   $effect(() => {
-    // Re-apply whenever any slider changes
     bitDepth; sampleRate; waveCrush
     applyEffects()
   })
 
-  // ── Decode audio bytes ────────────────────────────────────────
-  $effect(() => {
-    if (audioBytes) {
-      rawBytes = audioBytes
-      decodeAudio(audioBytes)
+  // ── Mode switching ────────────────────────────────────────────
+  async function switchMode(next) {
+    if (next === mode || busy) return
+    stop()
+
+    if (next === 'chiptune') {
+      mode = 'chiptune'
+      await ensureChiptune()
+    } else {
+      mode = 'dsp'
+      buildGraph()
+      duration = originalBuffer?.duration ?? 0
     }
-  })
-
-  async function decodeAudio(bytes) {
-    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-    // Clone so decodeAudioData doesn't detach the original ArrayBuffer
-    const ab2 = ab.slice(0)
-    const tempCtx = new AudioContext()
-    const buf = await tempCtx.decodeAudioData(ab2)
-    tempCtx.close()
-
-    await initChain(buf)
-
-    // Re-decode into the real context (decodeAudioData detaches the buffer)
-    const ab3 = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-    audioBuffer = await audioCtx.decodeAudioData(ab3.slice(0))
-    duration  = audioBuffer.duration
-    pausedAt  = 0
-    currentTime = 0
-    isPlaying = false
+    resetPlayback()
   }
 
-  // Rebuild chain when vocal removal is toggled (after first decode)
-  async function rebuildForVocalToggle() {
-    if (!rawBytes) return
+  async function ensureChiptune() {
+    chiptuneError = ''
+    try {
+      if (!notes) {
+        transcribing = true
+        transcribeProgress = 0
+        notes = await transcribe(originalBuffer, (p) => (transcribeProgress = p))
+        transcribing = false
+      }
+      await renderChiptuneBuffer()
+      buildGraph()
+    } catch (e) {
+      transcribing = false
+      rendering = false
+      chiptuneError = String(e?.message ?? e)
+      mode = 'dsp'
+      buildGraph()
+    }
+  }
+
+  async function renderChiptuneBuffer() {
+    rendering = true
+    try {
+      chiptuneBuffer = await renderChiptune(notes, originalBuffer.duration, {
+        waveform,
+        sampleRate: 44100,
+      })
+      duration = chiptuneBuffer.duration
+    } finally {
+      rendering = false
+    }
+  }
+
+  // Re-render when the waveform changes (notes are cached)
+  async function changeWaveform(w) {
+    if (w === waveform || busy || mode !== 'chiptune' || !notes) { waveform = w; return }
+    waveform = w
     const wasPlaying = isPlaying
     stop()
-    await decodeAudio(rawBytes)
+    await renderChiptuneBuffer()
+    resetPlayback()
+    if (wasPlaying) play()
+  }
+
+  // Rebuild DSP graph when vocal removal toggles
+  function toggleVocalRemoval() {
+    if (mode !== 'dsp') return
+    const wasPlaying = isPlaying
+    stop()
+    vocalRemoval = !vocalRemoval
+    buildGraph()
+    resetPlayback()
     if (wasPlaying) play()
   }
 
   // ── Playback ─────────────────────────────────────────────────
+  function resetPlayback() {
+    pausedAt = 0
+    currentTime = 0
+    isPlaying = false
+  }
+
   function play() {
-    if (!audioBuffer || !audioCtx || !chainEntry) return
+    if (!activeBuffer || !audioCtx || !chainEntry) return
     source = audioCtx.createBufferSource()
-    source.buffer = audioBuffer
+    source.buffer = activeBuffer
     source.connect(chainEntry)
     source.onended = () => {
       if (isPlaying) { isPlaying = false; pausedAt = 0; currentTime = 0 }
@@ -149,7 +235,7 @@
   function pause() {
     if (!source) return
     source.onended = null
-    source.stop()
+    try { source.stop() } catch {}
     source = null
     pausedAt = audioCtx.currentTime - startedAt
     isPlaying = false
@@ -163,16 +249,15 @@
   }
 
   function togglePlay() { isPlaying ? pause() : play() }
-
   function restart() { stop(); play() }
 
   function seek(e) {
     const rect  = e.currentTarget.getBoundingClientRect()
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    const newTime = ratio * duration
     const wasPlaying = isPlaying
     if (isPlaying) pause()
-    pausedAt = newTime; currentTime = newTime
+    pausedAt = ratio * duration
+    currentTime = pausedAt
     if (wasPlaying) play()
   }
 
@@ -192,50 +277,55 @@
   let downloading = $state(false)
 
   async function handleDownload() {
-    if (!audioBuffer || downloading) return
+    if (!activeBuffer || downloading || busy) return
     downloading = true
     try {
-      const offlineCtx = new OfflineAudioContext(
-        1,
-        Math.ceil(audioBuffer.duration * sampleRate),
-        sampleRate
-      )
-
-      const og = offlineCtx.createGain()
-      const os = offlineCtx.createWaveShaper()
-      const ol = offlineCtx.createBiquadFilter()
-
-      og.gain.value   = 0.8 + waveCrush * 5.0
-      os.curve        = makeBitCrushCurve(bitDepth)
-      os.oversample   = 'none'
-      ol.type         = 'lowpass'
-      ol.frequency.value = Math.min(sampleRate / 2, offlineCtx.sampleRate / 2)
-
-      let entryNode = og
-
-      if (vocalRemoval && audioBuffer.numberOfChannels >= 2) {
-        const sp  = offlineCtx.createChannelSplitter(2)
-        const inv = offlineCtx.createGain(); inv.gain.value = -1
-        const mg  = offlineCtx.createChannelMerger(1)
-        sp.connect(mg, 0, 0); sp.connect(inv, 1); inv.connect(mg, 0, 0)
-        mg.connect(og)
-        entryNode = sp
+      let wav
+      if (mode === 'chiptune') {
+        // Already rendered — just encode
+        wav = encodeWav(chiptuneBuffer.getChannelData(0), chiptuneBuffer.sampleRate)
+      } else {
+        wav = await renderDspWav()
       }
-
-      og.connect(os); os.connect(ol); ol.connect(offlineCtx.destination)
-
-      const src = offlineCtx.createBufferSource()
-      src.buffer = audioBuffer
-      src.connect(entryNode)
-      src.start(0)
-
-      const rendered = await offlineCtx.startRendering()
-      const wav      = encodeWav(rendered.getChannelData(0), sampleRate)
-      const bytes    = Array.from(new Uint8Array(wav))
-      await invoke('save_audio_file', { bytes, filename: (trackName || 'mofusand-synth') + '.wav' })
+      const bytes = Array.from(new Uint8Array(wav))
+      const suffix = mode === 'chiptune' ? '-chiptune' : '-crushed'
+      await invoke('save_audio_file', { bytes, filename: (trackName || 'mofusand-synth') + suffix + '.wav' })
     } finally {
       downloading = false
     }
+  }
+
+  async function renderDspWav() {
+    const offlineCtx = new OfflineAudioContext(
+      1,
+      Math.ceil(originalBuffer.duration * sampleRate),
+      sampleRate
+    )
+    const og = offlineCtx.createGain()
+    const os = offlineCtx.createWaveShaper()
+    const ol = offlineCtx.createBiquadFilter()
+    og.gain.value = 0.8 + waveCrush * 5.0
+    os.curve = makeBitCrushCurve(bitDepth)
+    os.oversample = 'none'
+    ol.type = 'lowpass'
+    ol.frequency.value = Math.min(sampleRate / 2, offlineCtx.sampleRate / 2)
+
+    let entry = og
+    if (vocalRemoval && originalBuffer.numberOfChannels >= 2) {
+      const sp = offlineCtx.createChannelSplitter(2)
+      const inv = offlineCtx.createGain(); inv.gain.value = -1
+      const mg = offlineCtx.createChannelMerger(1)
+      sp.connect(mg, 0, 0); sp.connect(inv, 1); inv.connect(mg, 0, 0)
+      mg.connect(og); entry = sp
+    }
+    og.connect(os); os.connect(ol); ol.connect(offlineCtx.destination)
+
+    const src = offlineCtx.createBufferSource()
+    src.buffer = originalBuffer
+    src.connect(entry)
+    src.start(0)
+    const rendered = await offlineCtx.startRendering()
+    return encodeWav(rendered.getChannelData(0), sampleRate)
   }
 
   onDestroy(() => {
@@ -244,61 +334,146 @@
     if (audioCtx) try { audioCtx.close() } catch {}
   })
 
-  const progressPct   = $derived(duration > 0 ? (currentTime / duration) * 100 : 0)
-  const isStereo      = $derived((audioBuffer?.numberOfChannels ?? 0) >= 2)
+  const progressPct = $derived(duration > 0 ? (currentTime / duration) * 100 : 0)
+  const WAVEFORMS = ['square', 'triangle', 'pulse', 'sawtooth']
 </script>
 
-{#if audioBuffer}
-  <!-- Player -->
+{#if originalBuffer}
+  <!-- Mode toggle -->
   <div class="section">
-    <div class="section-label">🎀 now playing</div>
-    <div class="track-name">{trackName || 'Unknown track'}</div>
-    <div class="player-row">
-      <button class="btn-icon" onclick={restart}>⏮</button>
-      <button class="btn-play" onclick={togglePlay}>{isPlaying ? '⏸' : '▶'}</button>
-      <button class="btn-icon" onclick={stop}>⏹</button>
-      <div
-        class="seek-bar"
-        onclick={seek}
-        role="slider"
-        aria-valuenow={currentTime}
-        aria-valuemin={0}
-        aria-valuemax={duration}
-        tabindex="0"
-      >
-        <div class="seek-fill" style="width: {progressPct}%"></div>
-      </div>
-      <span class="time">{fmt(currentTime)} / {fmt(duration)}</span>
-    </div>
-  </div>
-
-  <!-- Vocal removal toggle -->
-  <div class="section">
-    <div class="section-label">🎤 vocal removal</div>
-    <div style="display:flex;align-items:center;gap:12px;">
+    <div class="section-label">★ conversion mode</div>
+    <div class="mode-row">
       <button
-        class="btn-primary"
-        style={vocalRemoval ? 'background: linear-gradient(135deg,#a07840,#7a5c2e);' : ''}
-        disabled={!isStereo}
-        onclick={() => { vocalRemoval = !vocalRemoval; rebuildForVocalToggle() }}
-      >
-        {vocalRemoval ? '✓ Vocals Removed' : '🎤 Remove Vocals'}
-      </button>
-      {#if !isStereo}
-        <span style="font-size:10px;color:var(--text-muted);">Mono audio — vocal removal unavailable</span>
-      {/if}
+        class="mode-btn {mode === 'dsp' ? 'active' : ''}"
+        disabled={busy}
+        onclick={() => switchMode('dsp')}
+      >🎛 DSP Crush</button>
+      <button
+        class="mode-btn {mode === 'chiptune' ? 'active' : ''}"
+        disabled={busy}
+        onclick={() => switchMode('chiptune')}
+      >🎮 True Chiptune</button>
     </div>
+    {#if mode === 'chiptune'}
+      <p class="mode-hint">Detects the notes in the song and replays them on 8-bit oscillators.</p>
+    {/if}
   </div>
 
-  <!-- Chiptune controls -->
-  <ChiptuneControls bind:bitDepth bind:sampleRate bind:waveCrush />
+  <!-- Transcription / render progress -->
+  {#if busy}
+    <div class="section">
+      <div class="section-label">♪ {transcribing ? 'listening to the song...' : 'rendering chiptune...'}</div>
+      <div class="progress-bar">
+        <div
+          class="progress-fill {rendering ? 'animated' : ''}"
+          style="width: {transcribing ? Math.round(transcribeProgress * 100) : 100}%"
+        ></div>
+      </div>
+    </div>
+  {/if}
 
-  <div class="ornate-divider">· · ✦ · ·</div>
+  {#if chiptuneError}
+    <div class="section">
+      <div class="section-label">⚠ chiptune error</div>
+      <div class="progress-label error">{chiptuneError}</div>
+    </div>
+  {/if}
 
-  <!-- Download -->
-  <div class="section">
-    <button class="btn-download" disabled={downloading} onclick={handleDownload}>
-      {downloading ? '♡ Rendering...' : '♡ Download as WAV ♡'}
-    </button>
-  </div>
+  <!-- Player -->
+  {#if activeBuffer && !busy}
+    <div class="section">
+      <div class="section-label">🎀 now playing</div>
+      <div class="track-name">{trackName || 'Unknown track'}</div>
+      <div class="player-row">
+        <button class="btn-icon" onclick={restart}>⏮</button>
+        <button class="btn-play" onclick={togglePlay}>{isPlaying ? '⏸' : '▶'}</button>
+        <button class="btn-icon" onclick={stop}>⏹</button>
+        <div
+          class="seek-bar"
+          onclick={seek}
+          role="slider"
+          aria-valuenow={currentTime}
+          aria-valuemin={0}
+          aria-valuemax={duration}
+          tabindex="0"
+        >
+          <div class="seek-fill" style="width: {progressPct}%"></div>
+        </div>
+        <span class="time">{fmt(currentTime)} / {fmt(duration)}</span>
+      </div>
+    </div>
+
+    {#if mode === 'dsp'}
+      <!-- Vocal removal -->
+      <div class="section">
+        <div class="section-label">🎤 vocal removal</div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button
+            class="btn-primary"
+            style={vocalRemoval ? 'background: linear-gradient(135deg,#a07840,#7a5c2e);' : ''}
+            disabled={!isStereo}
+            onclick={toggleVocalRemoval}
+          >{vocalRemoval ? '✓ Vocals Removed' : '🎤 Remove Vocals'}</button>
+          {#if !isStereo}
+            <span style="font-size:10px;color:var(--text-muted);">Mono audio — unavailable</span>
+          {/if}
+        </div>
+      </div>
+
+      <ChiptuneControls bind:bitDepth bind:sampleRate bind:waveCrush />
+    {:else}
+      <!-- Chiptune waveform selector -->
+      <div class="section">
+        <div class="section-label">🎹 oscillator waveform</div>
+        <div class="wave-row">
+          {#each WAVEFORMS as w}
+            <button
+              class="wave-btn {waveform === w ? 'active' : ''}"
+              disabled={busy}
+              onclick={() => changeWaveform(w)}
+            >{w}</button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <div class="ornate-divider">· · ✦ · ·</div>
+
+    <div class="section">
+      <button class="btn-download" disabled={downloading || busy} onclick={handleDownload}>
+        {downloading ? '♡ Rendering...' : '♡ Download as WAV ♡'}
+      </button>
+    </div>
+  {/if}
 {/if}
+
+<style>
+  .mode-row, .wave-row { display: flex; gap: 8px; }
+  .mode-btn, .wave-btn {
+    flex: 1;
+    padding: 9px;
+    border-radius: 50px;
+    border: 1px solid var(--gold-light);
+    background: var(--cream);
+    color: var(--gold-dark);
+    font-family: Georgia, serif;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .wave-btn { text-transform: capitalize; font-size: 11px; }
+  .mode-btn:hover:not(:disabled), .wave-btn:hover:not(:disabled) { background: var(--progress-bg); }
+  .mode-btn.active, .wave-btn.active {
+    background: linear-gradient(135deg, var(--gold), var(--gold-dark));
+    color: var(--cream);
+    border-color: var(--gold-dark);
+  }
+  .mode-btn:disabled, .wave-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .mode-hint {
+    font-size: 10px;
+    color: var(--text-muted);
+    margin-top: 8px;
+    font-style: italic;
+  }
+</style>
