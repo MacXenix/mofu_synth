@@ -1,0 +1,10 @@
+# Normalize line endings — checkout with OS-native, store as LF
+* text=auto eol=lf
+
+# Binary files — never touch
+*.png binary
+*.ico binary
+*.icns binary
+*.svg text eol=lf
+*.wav binary
+*.mp3 binary
