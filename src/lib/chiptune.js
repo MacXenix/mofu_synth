@@ -12,18 +12,82 @@ function midiToFreq(midi) {
   return FREQ_A4 * Math.pow(2, (midi - MIDI_A4) / 12)
 }
 
-// One sample of a waveform for a phase in [0, 1).
-function waveSample(type, phase, duty) {
+// Keep at most `maxVoices` notes sounding at any instant. `focus` decides which
+// notes win when there are too many: the melody usually rides on top (highest
+// pitch), so that's the default — picking by loudness tends to grab the bass.
+function capPolyphony(notes, maxVoices, durationSeconds, focus = 'melody') {
+  if (!maxVoices || maxVoices >= 16) return notes
+
+  const RES = 100 // time buckets per second (10 ms)
+  const buckets = new Uint16Array(Math.ceil(durationSeconds * RES) + 2)
+
+  // Higher score = higher priority to survive the cap.
+  const score = (n) =>
+    focus === 'loudest' ? n.amplitude :
+    focus === 'bass'    ? -n.pitchMidi :
+    /* melody */          n.pitchMidi + n.amplitude // pitch dominates; loudness breaks ties
+
+  const ranked = [...notes].sort((a, b) => score(b) - score(a))
+  const kept = []
+
+  for (const n of ranked) {
+    const s = Math.max(0, Math.floor(n.startTimeSeconds * RES))
+    const e = Math.min(buckets.length, Math.ceil((n.startTimeSeconds + n.durationSeconds) * RES))
+
+    let fits = true
+    for (let i = s; i < e; i++) {
+      if (buckets[i] >= maxVoices) { fits = false; break }
+    }
+    if (!fits) continue
+
+    for (let i = s; i < e; i++) buckets[i]++
+    kept.push(n)
+  }
+
+  // Restore chronological order for synthesis.
+  kept.sort((a, b) => a.startTimeSeconds - b.startTimeSeconds)
+  return kept
+}
+
+// PolyBLEP: a small correction applied at a waveform's discontinuities to
+// band-limit it, removing most aliasing. `t` is phase [0,1), `dt` is the
+// per-sample phase increment (frequency / sampleRate).
+function polyBlep(t, dt) {
+  if (t < dt) {
+    t /= dt
+    return t + t - t * t - 1
+  }
+  if (t > 1 - dt) {
+    t = (t - 1) / dt
+    return t * t + t + t + 1
+  }
+  return 0
+}
+
+// One band-limited sample of a waveform for a phase in [0, 1).
+function waveSample(type, phase, dt, duty) {
   switch (type) {
-    case 'pulse':
-      return phase < duty ? 1 : -1
-    case 'sawtooth':
-      return 2 * phase - 1
+    case 'sawtooth': {
+      let v = 2 * phase - 1
+      v -= polyBlep(phase, dt)
+      return v
+    }
+    case 'pulse': {
+      let v = phase < duty ? 1 : -1
+      v += polyBlep(phase, dt)
+      v -= polyBlep((phase - duty + 1) % 1, dt)
+      return v
+    }
     case 'triangle':
+      // Triangle has no jump discontinuity, so it barely aliases — leave naive.
       return phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase
     case 'square':
-    default:
-      return phase < 0.5 ? 1 : -1
+    default: {
+      let v = phase < 0.5 ? 1 : -1
+      v += polyBlep(phase, dt)
+      v -= polyBlep((phase + 0.5) % 1, dt)
+      return v
+    }
   }
 }
 
@@ -45,7 +109,11 @@ export async function renderChiptune(notes, durationSeconds, opts = {}) {
     sampleRate = 44100,
     duty = 0.5,
     masterGain = 0.3,
+    maxVoices = 4,
+    focus = 'melody',
   } = opts
+
+  const playNotes = capPolyphony(notes, maxVoices, durationSeconds, focus)
 
   const length = Math.max(1, Math.ceil((durationSeconds + 0.2) * sampleRate))
   const out = new Float32Array(length)
@@ -57,7 +125,7 @@ export async function renderChiptune(notes, durationSeconds, opts = {}) {
   // Let the "rendering..." UI paint before the (fast, blocking) synthesis loop.
   await new Promise((r) => setTimeout(r, 0))
 
-  for (const note of notes) {
+  for (const note of playNotes) {
     const start = Math.floor(note.startTimeSeconds * sampleRate)
     if (start >= length) continue
 
@@ -75,7 +143,7 @@ export async function renderChiptune(notes, durationSeconds, opts = {}) {
       const rel = n - i
       if (rel < release) env = Math.min(env, rel / release)
 
-      out[start + i] += waveSample(waveform, phase, duty) * amp * env
+      out[start + i] += waveSample(waveform, phase, phaseInc, duty) * amp * env
       phase += phaseInc
       if (phase >= 1) phase -= 1
     }

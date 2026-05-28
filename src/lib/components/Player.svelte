@@ -20,6 +20,8 @@
 
   // ── Chiptune params ───────────────────────────────────────────
   let waveform = $state('square') // 'square' | 'triangle' | 'pulse' | 'sawtooth'
+  let maxVoices = $state(3)        // polyphony cap (1 = melody only)
+  let focus = $state('melody')     // 'melody' | 'loudest' | 'bass'
   let notes = null
   let transcribing = $state(false)
   let transcribeProgress = $state(0)
@@ -192,6 +194,8 @@
       chiptuneBuffer = await renderChiptune(notes, originalBuffer.duration, {
         waveform,
         sampleRate: 44100,
+        maxVoices,
+        focus,
       })
       duration = chiptuneBuffer.duration
     } finally {
@@ -203,6 +207,22 @@
   async function changeWaveform(w) {
     if (w === waveform || busy || mode !== 'chiptune' || !notes) { waveform = w; return }
     waveform = w
+    await rerenderChiptune()
+  }
+
+  // Re-render when the polyphony cap changes (bind:value already set maxVoices)
+  async function changeVoices() {
+    if (busy || mode !== 'chiptune' || !notes) return
+    await rerenderChiptune()
+  }
+
+  async function changeFocus(f) {
+    if (f === focus || busy || mode !== 'chiptune' || !notes) { focus = f; return }
+    focus = f
+    await rerenderChiptune()
+  }
+
+  async function rerenderChiptune() {
     const wasPlaying = isPlaying
     stop()
     await renderChiptuneBuffer()
@@ -388,6 +408,11 @@
 
   const progressPct = $derived(duration > 0 ? (currentTime / duration) * 100 : 0)
   const WAVEFORMS = ['square', 'triangle', 'pulse', 'sawtooth']
+  const FOCUSES = [
+    { id: 'melody', label: '🎵 Melody' },
+    { id: 'loudest', label: '🔊 Loudest' },
+    { id: 'bass', label: '🎸 Bass' },
+  ]
 </script>
 
 {#if originalBuffer}
@@ -491,6 +516,41 @@
               onclick={() => changeWaveform(w)}
             >{w}</button>
           {/each}
+        </div>
+
+        <div style="margin-top:16px;">
+          <div class="slider-header" style="margin-bottom:6px;">
+            <span class="slider-name">Keep which notes?</span>
+          </div>
+          <div class="wave-row">
+            {#each FOCUSES as f}
+              <button
+                class="wave-btn {focus === f.id ? 'active' : ''}"
+                disabled={busy}
+                onclick={() => changeFocus(f.id)}
+              >{f.label}</button>
+            {/each}
+          </div>
+        </div>
+
+        <div style="margin-top:16px;">
+          <div class="slider-header">
+            <span class="slider-name">Voices (polyphony)</span>
+            <span class="slider-val">{maxVoices === 1 ? 'solo' : maxVoices}</span>
+          </div>
+          <input
+            type="range"
+            min="1"
+            max="8"
+            step="1"
+            bind:value={maxVoices}
+            onchange={changeVoices}
+            disabled={busy}
+          />
+          <div class="slider-range">
+            <span>1 · clean melody</span>
+            <span>8 · full</span>
+          </div>
         </div>
       </div>
     {/if}
