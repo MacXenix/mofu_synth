@@ -15,9 +15,8 @@
     trackName = ''
 
     try {
-      const { path, title } = await invoke('download_audio', { url })
-      const bytes = await invoke('read_audio_file', { path })
-      audioBytes = new Uint8Array(bytes)
+      const { title, data } = await invoke('download_audio', { url })
+      audioBytes = new Uint8Array(data)
       trackName = title
       status = 'ready'
     } catch (err) {

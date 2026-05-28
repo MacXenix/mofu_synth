@@ -4,8 +4,8 @@ use std::process::Command;
 
 #[derive(Serialize)]
 pub struct DownloadResult {
-    pub path: String,
     pub title: String,
+    pub data: Vec<u8>,
 }
 
 #[tauri::command]
@@ -49,7 +49,17 @@ pub fn download_audio(url: String) -> Result<DownloadResult, String> {
     let title = parts.next().unwrap_or("Unknown").to_string();
     let path = parts.next().unwrap_or("").trim().to_string();
 
-    Ok(DownloadResult { path, title })
+    if path.is_empty() {
+        return Err("yt-dlp did not report a downloaded file path".to_string());
+    }
+
+    // Read the audio into memory, then delete the temp file — we only ever
+    // need the bytes, so nothing should linger in the temp directory.
+    let data = std::fs::read(&path)
+        .map_err(|e| format!("Could not read downloaded file: {}", e))?;
+    let _ = std::fs::remove_file(&path); // best-effort cleanup
+
+    Ok(DownloadResult { title, data })
 }
 
 #[cfg(test)]
