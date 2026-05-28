@@ -1,5 +1,9 @@
-// Chiptune synthesizer — turns basic-pitch note events into a rendered
-// AudioBuffer of square/triangle/pulse oscillators with fast envelopes.
+// Chiptune synthesizer — manual sample synthesis.
+//
+// We know every note up front and only need the final offline buffer, so we
+// write samples directly into a Float32Array instead of spinning up thousands
+// of OscillatorNodes in a Web Audio graph. For dense songs this is far faster,
+// and it produces the same intentionally lo-fi (aliased) waveforms.
 
 const MIDI_A4 = 69
 const FREQ_A4 = 440
@@ -8,28 +12,31 @@ function midiToFreq(midi) {
   return FREQ_A4 * Math.pow(2, (midi - MIDI_A4) / 12)
 }
 
-// A real NES-style pulse wave at a given duty cycle (0–1), built as a
-// PeriodicWave from its Fourier series. 0.5 == square.
-function makePulseWave(ctx, duty = 0.5, harmonics = 32) {
-  const real = new Float32Array(harmonics + 1)
-  const imag = new Float32Array(harmonics + 1)
-  for (let n = 1; n <= harmonics; n++) {
-    // Fourier coefficients of a pulse wave
-    imag[n] = (2 / (n * Math.PI)) * Math.sin(n * Math.PI * duty)
+// One sample of a waveform for a phase in [0, 1).
+function waveSample(type, phase, duty) {
+  switch (type) {
+    case 'pulse':
+      return phase < duty ? 1 : -1
+    case 'sawtooth':
+      return 2 * phase - 1
+    case 'triangle':
+      return phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase
+    case 'square':
+    default:
+      return phase < 0.5 ? 1 : -1
   }
-  return ctx.createPeriodicWave(real, imag, { disableNormalization: false })
 }
 
 /**
- * Render note events into a mono chiptune AudioBuffer.
+ * Render note events into a mono chiptune AudioBuffer via direct synthesis.
  *
  * @param {Array<{startTimeSeconds:number,durationSeconds:number,pitchMidi:number,amplitude:number}>} notes
- * @param {number} durationSeconds - total length of the rendered buffer
+ * @param {number} durationSeconds
  * @param {object} opts
  * @param {'square'|'triangle'|'sawtooth'|'pulse'} [opts.waveform='square']
  * @param {number} [opts.sampleRate=44100]
- * @param {number} [opts.duty=0.5] - pulse duty cycle when waveform==='pulse'
- * @param {number} [opts.masterGain=0.25]
+ * @param {number} [opts.duty=0.5]
+ * @param {number} [opts.masterGain=0.3]
  * @returns {Promise<AudioBuffer>}
  */
 export async function renderChiptune(notes, durationSeconds, opts = {}) {
@@ -37,44 +44,50 @@ export async function renderChiptune(notes, durationSeconds, opts = {}) {
     waveform = 'square',
     sampleRate = 44100,
     duty = 0.5,
-    masterGain = 0.25,
+    masterGain = 0.3,
   } = opts
 
   const length = Math.max(1, Math.ceil((durationSeconds + 0.2) * sampleRate))
-  const ctx = new OfflineAudioContext(1, length, sampleRate)
+  const out = new Float32Array(length)
 
-  const master = ctx.createGain()
-  master.gain.value = masterGain
-  master.connect(ctx.destination)
+  const attack = Math.max(1, Math.floor(0.005 * sampleRate)) // 5 ms
+  const release = Math.max(1, Math.floor(0.03 * sampleRate)) // 30 ms
+  const minLen = Math.floor(0.05 * sampleRate)
 
-  const pulseWave = waveform === 'pulse' ? makePulseWave(ctx, duty) : null
+  // Let the "rendering..." UI paint before the (fast, blocking) synthesis loop.
+  await new Promise((r) => setTimeout(r, 0))
 
   for (const note of notes) {
-    const start = Math.max(0, note.startTimeSeconds)
-    const dur = Math.max(0.05, note.durationSeconds)
-    const freq = midiToFreq(note.pitchMidi)
+    const start = Math.floor(note.startTimeSeconds * sampleRate)
+    if (start >= length) continue
 
-    const osc = ctx.createOscillator()
-    if (pulseWave) {
-      osc.setPeriodicWave(pulseWave)
-    } else {
-      osc.type = waveform
+    const len = Math.max(minLen, Math.floor(note.durationSeconds * sampleRate))
+    const end = Math.min(length, start + len)
+    const n = end - start
+    const phaseInc = midiToFreq(note.pitchMidi) / sampleRate
+    const amp = Math.min(1, Math.max(0.15, note.amplitude)) * masterGain
+
+    let phase = 0
+    for (let i = 0; i < n; i++) {
+      // Fast attack, quick release; min() handles notes shorter than the ramps.
+      let env = 1
+      if (i < attack) env = i / attack
+      const rel = n - i
+      if (rel < release) env = Math.min(env, rel / release)
+
+      out[start + i] += waveSample(waveform, phase, duty) * amp * env
+      phase += phaseInc
+      if (phase >= 1) phase -= 1
     }
-    osc.frequency.value = freq
-
-    const env = ctx.createGain()
-    const amp = Math.min(1, Math.max(0.15, note.amplitude))
-    // Chiptune envelope: near-instant attack, sustain, quick release
-    env.gain.setValueAtTime(0, start)
-    env.gain.linearRampToValueAtTime(amp, start + 0.005)
-    env.gain.setValueAtTime(amp, Math.max(start + 0.006, start + dur - 0.03))
-    env.gain.linearRampToValueAtTime(0, start + dur)
-
-    osc.connect(env)
-    env.connect(master)
-    osc.start(start)
-    osc.stop(start + dur + 0.03)
   }
 
-  return await ctx.startRendering()
+  // Hard-clip summed overlaps — also authentically lo-fi.
+  for (let i = 0; i < length; i++) {
+    if (out[i] > 1) out[i] = 1
+    else if (out[i] < -1) out[i] = -1
+  }
+
+  const buffer = new AudioBuffer({ length, sampleRate, numberOfChannels: 1 })
+  buffer.copyToChannel(out, 0)
+  return buffer
 }
